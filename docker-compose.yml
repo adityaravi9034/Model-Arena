@@ -1,0 +1,122 @@
+version: "3.9"
+
+services:
+  # ── Datastores ──────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    env_file: .env
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U modelarena"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    env_file: .env
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - miniodata:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # ── MLflow ──────────────────────────────────────────────
+  mlflow:
+    image: ghcr.io/mlflow/mlflow
+    command: mlflow server --host 0.0.0.0 --port 5000 --backend-store-uri sqlite:///mlflow/mlflow.db --default-artifact-root /mlflow/artifacts
+    ports:
+      - "5001:5001"
+    volumes:
+      - mlflowdata:/mlflow
+
+  # ── Backend (FastAPI) ───────────────────────────────────
+  backend:
+    build:
+      context: ./backend
+    # Override Dockerfile CMD to drop --reload (smoke test doesn't need hot reload).
+    command: uvicorn main:app --host 0.0.0.0 --port 8000
+    env_file: .env
+    environment:
+      - MLFLOW_TRACKING_URI=http://mlflow:5000
+    ports:
+      - "8000:8000"
+    # NOTE: no bind mount. macOS Docker Desktop's VirtioFS hits EDEADLK
+    # ("Resource deadlock avoided") on importlib reads from bind-mounted code.
+    # Code is baked into the image at build time via `COPY . .` — rebuild on changes.
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      mlflow:
+        condition: service_started
+
+  # ── Celery worker (sandbox grading + nightly agent) ─────
+  celery-worker:
+    build:
+      context: ./backend
+    env_file: .env
+    environment:
+      - MLFLOW_TRACKING_URI=http://mlflow:5000
+      # celery's import_from_cwd only adds cwd to sys.path while loading -A,
+      # then reverts. autodiscover_tasks(["sandbox"]) fires later and can't
+      # find /app/sandbox unless PYTHONPATH points there.
+      - PYTHONPATH=/app
+    command: celery -A celery_app worker --loglevel=info --concurrency=1
+    volumes:
+      # Same EDEADLK issue as backend — code is baked into the image. No code bind mount.
+      # Docker-in-Docker: worker spawns sandbox containers on the host daemon
+      - /var/run/docker.sock:/var/run/docker.sock
+      # Shared /tmp so paths created via tempfile.mkdtemp inside the worker
+      # are also visible to the host docker daemon when bind-mounting into
+      # the sandbox container.
+      - /tmp:/tmp
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      mlflow:
+        condition: service_started
+
+  # ── Frontend (Next.js) ─────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+      - /app/.next
+    depends_on:
+      - backend
+
+volumes:
+  pgdata:
+  miniodata:
+  mlflowdata:

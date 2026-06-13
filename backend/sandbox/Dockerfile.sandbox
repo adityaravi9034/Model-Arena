@@ -1,0 +1,21 @@
+# Sandbox image for running participant code.
+# Pre-installs ONLY the allowed packages — no pip, no internet at runtime.
+FROM python:3.11-slim
+
+RUN pip install --no-cache-dir \
+    numpy==1.26.4 \
+    pandas==2.2.2 \
+    scikit-learn==1.5.1 \
+    xgboost==2.0.3 \
+    && rm -rf /root/.cache/pip
+
+# Remove pip so participants cannot install extra packages
+RUN pip uninstall -y pip setuptools wheel 2>/dev/null; true
+
+# Create the workspace and data directories
+RUN mkdir -p /workspace /data
+
+WORKDIR /workspace
+
+# Default entrypoint runs the mounted solution.py
+ENTRYPOINT ["python", "/workspace/solution.py"]
